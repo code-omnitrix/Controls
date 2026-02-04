@@ -13,12 +13,12 @@ from control_v2.telemetryplot import TelemetryVisualizer, generate_turning_arc
 # ================================
 # Control Constants
 # ================================
-MAX_VELOCITY = 11.0
-VEL_LIMIT_FACTOR = 0.8   # Slow down more in corners to prevent overshoot
+MAX_VELOCITY = 1.5
+VEL_LIMIT_FACTOR = 0.6   # Slow down more in corners to prevent overshoot
 ROUTE_IS_LOOP = False
 STOP_SPEED_THRESHOLD = -10.1
 WHEELBASE_M = 1.5 
-MAX_STEER_RAD = 0.52 
+MAX_STEER_RAD = 0.7 
 
 # Optimization Constants
 PREDICTION_DT = 0.4      # Reduced to 0.4s for tighter reaction on circles
