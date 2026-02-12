@@ -10,7 +10,7 @@ import math
 
 
 class ROSInterface(Node):
-    def __init__(self, odom_topic="/slam/odom", cmd_topic="/cmd", path_topic="/path_points"):
+    def __init__(self, odom_topic="/ground_truth/odom", cmd_topic="/cmd", path_topic="/planned_path"):
         super().__init__('ros_interface')
 
         self.cx, self.cy, self.yaw, self.speed = 0.0, 0.0, 0.0, 0.0

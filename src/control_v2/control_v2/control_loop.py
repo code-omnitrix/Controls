@@ -11,25 +11,38 @@ from control_v2.control_utils import *
 from control_v2.telemetryplot import TelemetryVisualizer, generate_turning_arc
 
 # ================================
-# Control Constants
+# Control Constants  (aligned to EufsVehicalParams_Dry.yaml)
 # ================================
-MAX_VELOCITY = 1.5
-VEL_LIMIT_FACTOR = 0.6   # Slow down more in corners to prevent overshoot
+MAX_VELOCITY = 10.0        # m/s target cruise
 ROUTE_IS_LOOP = False
-STOP_SPEED_THRESHOLD = -10.1
-WHEELBASE_M = 1.5 
-MAX_STEER_RAD = 0.7 
+STOP_SPEED_THRESHOLD = 0.3
+WHEELBASE_M = 1.58        # from YAML
+MAX_STEER_RAD = 0.52      # ±30 deg from YAML
+
+# Steering actuator model  (calibrate via steering_delay_test.py)
+STEER_RATE_MAX = 0.14      # rad/s – conservative default
 
 # Optimization Constants
-PREDICTION_DT = 0.4      # Reduced to 0.4s for tighter reaction on circles
-SEARCH_START_IDX = 2    
-SEARCH_END_IDX = 12      # Reduced search horizon to prevent cutting corners too early
-STEP_SIZE = 1            # Check every point for maximum smoothness
+PREDICTION_DT = 0.4
+SEARCH_START_IDX = 2
+SEARCH_END_IDX = 12
+STEP_SIZE = 1
+PREDICTION_SUBSTEPS = 4    # sub-steps for rate-limited prediction
 
 # Stability Constants
-STEER_ALPHA = 0.3        # Low Pass Filter: 0.2 = Smooth/Slow, 1.0 = Instant/Jittery
-CONTINUITY_WEIGHT = 0.5  # Cost penalty per index jump (prevents teleporting)
-SATURATION_WEIGHT = 15.0 # Cost penalty for exceeding steering limits
+STEER_ALPHA = 0.35         # LPF on steering command
+CONTINUITY_WEIGHT = 0.5
+SATURATION_WEIGHT = 15.0
+
+# Anticipatory steering
+LEAD_ALPHA = 0.3           # blend weight toward future steering
+LEAD_OFFSET = 2            # indices ahead
+
+# Velocity profiler limits
+AY_MAX = 4.0               # lateral accel limit for corner speed
+AX_MAX = 3.0               # longitudinal accel
+DX_MAX = 5.0               # braking decel
+V_MIN_PROFILE = 4.0        # minimum profiler output speed
 
 # ================================
 # Visualization Constants
@@ -47,7 +60,12 @@ def main():
     executor.add_node(node)
     threading.Thread(target=executor.spin, daemon=True).start()
 
-    th_pid = PID(3.2, 0, 0)
+    # Longitudinal PID  (output = accel in m/s²)
+    th_pid = PIDRange(kp=2.0, ki=0.5, kd=0.1, out_min=-5.0, out_max=3.0)
+
+    # Steering actuator model — tracks estimated real steering angle
+    actuator = SteeringActuatorModel(rate_max=STEER_RATE_MAX,
+                                     steer_limit=MAX_STEER_RAD)
     
     print("⏳ Waiting for first odometry message...")
     while True:
@@ -72,7 +90,9 @@ def main():
     
     cur_idx = 0
     viz = None
-    path_yaws = [] 
+    path_yaws = []
+    v_profile = None        # cached velocity profile for current path window
+    prev_path_hash = None   # detect path changes to avoid re-profiling every frame
 
     plt.ion()
 
@@ -114,6 +134,20 @@ def main():
         curve = compute_signed_curvature(route_x, route_y)
         cx, cy, yaw, speed, have_odom = node.get_state()
         cur_idx = local_closest_index((cx, cy), route_x, route_y, cur_idx, loop=ROUTE_IS_LOOP)
+
+        # 3b. Velocity Profile  (recompute only when path changes)
+        path_hash = (len(route_x), round(route_x[0], 3), round(route_y[0], 3),
+                     round(route_x[-1], 3), round(route_y[-1], 3))
+        if path_hash != prev_path_hash:
+            v_profile, _ = windowed_velocity_profile(
+                route_x, route_y, v_current=speed,
+                v_max=MAX_VELOCITY, v_min=V_MIN_PROFILE,
+                ay_max=AY_MAX, a_max=AX_MAX, d_max=DX_MAX,
+                steer_rate_max=STEER_RATE_MAX,
+                wheelbase=WHEELBASE_M,
+                resample_n=max(50, len(route_x) * 5)
+            )
+            prev_path_hash = path_hash
         
         # ---------------------------------------------------------
         # 4. OPTIMIZATION LOOP (Run EVERY Frame)
@@ -136,31 +170,41 @@ def main():
             start_search = cur_idx + SEARCH_START_IDX
             prev_best_idx = cur_idx # Reset memory
         
+        steer_candidates = {}   # {index: steer_angle} for anticipatory blending
+
         for i in range(start_search, end_search, STEP_SIZE):
             tx, ty = route_x[i], route_y[i]
             
             # A. Inverse Kinematics (Geometric Steering)
             steer_req = get_steering_to_point(cx, cy, yaw, tx, ty, WHEELBASE_M)
+            steer_candidates[i] = steer_req
             
-            # Clamp for physics prediction (simulating reality)
+            # Clamp for physics prediction
             valid_steer = max(-MAX_STEER_RAD, min(MAX_STEER_RAD, steer_req))
 
-            # B. Forward Prediction
-            approx_arc_curve = math.tan(valid_steer) / WHEELBASE_M
-            # Predict using a conservative speed (don't assume we can drift)
-            pred_v = min(max(speed, 1.0), 3.0) 
-            px, py, pyaw = predict_bicycle_state(cx, cy, yaw, pred_v, valid_steer, WHEELBASE_M, PREDICTION_DT)
+            # B. Forward Prediction — rate-limited multi-step
+            pred_v = min(max(speed, 1.0), MAX_VELOCITY)
+            px, py, pyaw = predict_bicycle_multistep(
+                cx, cy, yaw, pred_v,
+                actuator.actual,       # where the wheels ARE now
+                valid_steer,           # where we want them
+                STEER_RATE_MAX, WHEELBASE_M, PREDICTION_DT,
+                n_steps=PREDICTION_SUBSTEPS
+            )
             
             # C. Trajectory Cost
             cost, _ = calculate_trajectory_cost(px, py, pyaw, route_x, route_y, path_yaws, i)
             
             # --- STABILITY TERM 1: Saturation Penalty ---
-            # Penalize points that require impossible steering angles
             if abs(steer_req) > MAX_STEER_RAD:
                 cost += (abs(steer_req) - MAX_STEER_RAD) * SATURATION_WEIGHT
 
+            # --- STABILITY TERM 1b: Steering-rate feasibility penalty ---
+            time_needed = steering_time_needed(actuator.actual, valid_steer, STEER_RATE_MAX)
+            if time_needed > PREDICTION_DT:
+                cost += (time_needed - PREDICTION_DT) * SATURATION_WEIGHT * 0.5
+
             # --- STABILITY TERM 2: Continuity (Hysteresis) ---
-            # Penalize jumping far from the previous index
             dist_from_prev = abs(i - prev_best_idx)
             cost += dist_from_prev * CONTINUITY_WEIGHT
 
@@ -177,39 +221,56 @@ def main():
         # 5. CONTROL OUTPUT & SMOOTHING
         # ---------------------------------------------------------
         
-        # Clamp the requested steering to limits
-        raw_target_steer = max(-MAX_STEER_RAD, min(MAX_STEER_RAD, best_steer_req))
+        # Anticipatory steering: blend with the next candidate to pre-load the actuator
+        blended_steer = anticipatory_steering(
+            steer_candidates, best_idx, len(route_x),
+            lead_alpha=LEAD_ALPHA, lead_offset=LEAD_OFFSET
+        )
+        raw_target_steer = max(-MAX_STEER_RAD, min(MAX_STEER_RAD, blended_steer))
         
         # --- STABILITY TERM 3: Low Pass Filter ---
-        # Smooth out the high-frequency jitter
-        # Formula: New = (Alpha * Target) + ((1-Alpha) * Old)
         filtered_steer = (STEER_ALPHA * raw_target_steer) + ((1.0 - STEER_ALPHA) * filtered_steer)
+        
+        # Update the actuator model so predictions next frame know where wheels are
+        actuator.update(filtered_steer, dt)
         
         steering_norm = filtered_steer / MAX_STEER_RAD
 
-        # 6. Speed Control (Longitudinal)
-        # Slow down based on the *actual filtered* steering being applied
-        safe_idx = min(best_idx, len(curve) - 1)
-        
-        # Calculate speed limit based on steering angle (heavier steering = slower speed)
-        target_speed = MAX_VELOCITY * (1.0 - (VEL_LIMIT_FACTOR * abs(steering_norm)))
-        target_speed = max(1.0, min(MAX_VELOCITY, target_speed))
+        # 6. Speed Control  — Velocity Profiler
+        safe_idx = min(cur_idx, len(v_profile) - 1) if v_profile is not None else 0
+        if v_profile is not None and len(v_profile) > 0:
+            # Look 1-2 indices ahead so we brake *before* the corner, not in it
+            lookahead_speed_idx = min(safe_idx + 2, len(v_profile) - 1)
+            target_speed = float(min(v_profile[safe_idx], v_profile[lookahead_speed_idx]))
+        else:
+            target_speed = MAX_VELOCITY
+        target_speed = max(V_MIN_PROFILE, min(MAX_VELOCITY, target_speed))
 
         accel_cmd = th_pid.update(target_speed - speed, dt=dt)
-        accel_cmd = max(-3.0, min(3.0, accel_cmd))
 
         # 7. Visualization (Wall Time)
         if viz is not None:
-            viz.update_path_data(route_x, route_y, np.full_like(route_x, MAX_VELOCITY))
-            arc_pts = generate_turning_arc(cx, cy, yaw, filtered_steer, WHEELBASE_M)
+            # Show profiled velocity heatmap instead of flat MAX_VELOCITY
+            if v_profile is not None and len(v_profile) == len(route_x):
+                viz.update_path_data(route_x, route_y, v_profile)
+            else:
+                viz.update_path_data(route_x, route_y, np.full_like(route_x, MAX_VELOCITY))
+            arc_pts = generate_turning_arc(cx, cy, yaw, actuator.actual, WHEELBASE_M)
             
+            # CTE and heading error at current index
+            e_lat, theta_ref = cross_track_error(cx, cy, route_x, route_y, cur_idx, loop=ROUTE_IS_LOOP)
+            h_err = yaw - theta_ref
+            h_err = math.atan2(math.sin(h_err), math.cos(h_err))  # normalise
+
             viz.log_state(
                 x=cx, y=cy, yaw=yaw, speed=speed,
                 steering_cmd=steering_norm,
                 lookahead_pt=(route_x[best_idx], route_y[best_idx]),
                 future_pts=[best_pred_xy], 
                 arc_pts=arc_pts,
-                target_speed=target_speed
+                target_speed=target_speed,
+                cross_track_error=e_lat,
+                heading_error=h_err
             )
 
             if time.perf_counter() - last_viz_update_real >= (1.0 / VIZ_UPDATE_HZ):

@@ -435,3 +435,212 @@ def generate_velocity_profile(route_x, route_y, yaw_arr=None):
     v_smooth[-1] = v_final[-1]
     
     return v_smooth
+
+
+# ==================== Steering-Aware Control ====================
+#
+# These utilities model the simulator's rate-limited steering actuator
+# and couple lateral dynamics into the velocity profiler so the car
+# never enters a turn faster than the steering can physically track.
+# ================================================================
+
+# --- Tunables (calibrate with steering_delay_test.py) ---
+STEER_RATE_MAX = 1.0     # rad/s – peak steering slew the sim allows
+PREDICTION_SUBSTEPS = 4   # sub-steps for multi-step bicycle prediction
+LEAD_ALPHA = 0.3          # anticipatory steering blend factor
+LEAD_OFFSET = 2           # how many indices ahead to blend
+
+
+class SteeringActuatorModel:
+    """
+    Software model of the simulator's rate-limited steering rack.
+
+    Each tick, the *estimated* actual angle ramps toward the latest command
+    at a clamped slew rate.  This lets the controller know where the wheels
+    *really* are (approximately) rather than where they were told to go.
+    """
+
+    def __init__(self, rate_max: float = STEER_RATE_MAX,
+                 steer_limit: float = MAX_STEER_RAD):
+        self.rate_max = rate_max
+        self.steer_limit = steer_limit
+        self.actual = 0.0          # estimated real steering angle (rad)
+
+    def update(self, commanded: float, dt: float) -> float:
+        """Advance the model one tick.  Returns the new estimated angle."""
+        dt = max(dt, 1e-6)
+        error = commanded - self.actual
+        max_delta = self.rate_max * dt
+        self.actual += max(-max_delta, min(max_delta, error))
+        self.actual = max(-self.steer_limit, min(self.steer_limit, self.actual))
+        return self.actual
+
+    def reset(self, angle: float = 0.0):
+        self.actual = angle
+
+
+def predict_bicycle_multistep(x, y, yaw, v, current_steer, target_steer,
+                              steer_rate_max, wheelbase, total_dt,
+                              n_steps=PREDICTION_SUBSTEPS):
+    """
+    Forward-predict vehicle state with rate-limited steering.
+
+    Unlike `predict_bicycle_state` (which assumes instant steering),
+    this divides `total_dt` into sub-steps and ramps the steering
+    from `current_steer` → `target_steer` at `steer_rate_max`.
+
+    Returns (x, y, yaw) at the end of the horizon.
+    """
+    sub_dt = total_dt / max(n_steps, 1)
+    steer = current_steer
+
+    for _ in range(n_steps):
+        # Ramp steering toward target
+        error = target_steer - steer
+        max_delta = steer_rate_max * sub_dt
+        steer += max(-max_delta, min(max_delta, error))
+
+        # Kinematic bicycle for this sub-step
+        x, y, yaw = predict_bicycle_state(x, y, yaw, v, steer, wheelbase, sub_dt)
+
+    return x, y, yaw
+
+
+def steering_time_needed(current_steer, target_steer, rate_max=STEER_RATE_MAX):
+    """Seconds the actuator needs to slew from current to target angle."""
+    return abs(target_steer - current_steer) / max(rate_max, 1e-6)
+
+
+# -------------------- Windowed Velocity Profiler --------------------
+
+def windowed_velocity_profile(route_x, route_y, v_current,
+                              v_max=6.0, v_min=1.5,
+                              ay_max=AY_MAX, a_max=3.0, d_max=5.0,
+                              steer_rate_max=STEER_RATE_MAX,
+                              wheelbase=WHEELBASE_M,
+                              resample_n=50):
+    """
+    Build a velocity profile over a short path window (e.g. 8-point
+    perception output) that respects:
+
+      1.  Curvature-based cornering limit   v_corner = sqrt(ay_max / |k|)
+      2.  Steering-rate speed ceiling        v_steer  = rate_max / (|dk/ds| * L)
+      3.  Forward/backward accel/decel ramps
+
+    Parameters
+    ----------
+    route_x, route_y : 1-D array-like
+        Path waypoints (global frame).
+    v_current : float
+        Car's current speed (m/s).
+    v_max, v_min : float
+        Hard speed bounds.
+    ay_max : float
+        Lateral acceleration limit (m/s²).
+    a_max, d_max : float
+        Longitudinal accel / decel limits (m/s²).
+    steer_rate_max : float
+        Max steering slew rate (rad/s) from actuator model.
+    wheelbase : float
+        Vehicle wheelbase (m).
+    resample_n : int
+        How many dense points to resample the window into.
+
+    Returns
+    -------
+    v_profile : ndarray, shape (len(route_x),)
+        Target speed at each *original* waypoint.
+    v_profile_dense : ndarray, shape (resample_n,)
+        Target speed on the resampled dense grid (for debug/plot).
+    """
+    route_x = np.asarray(route_x, dtype=float)
+    route_y = np.asarray(route_y, dtype=float)
+    N = len(route_x)
+
+    if N < 2:
+        return np.full(N, v_current), np.full(max(1, resample_n), v_current)
+
+    # ---- 1. Resample for smooth curvature estimation ----
+    n_dense = max(resample_n, N)
+    x_d, y_d = resample_track(route_x, route_y, num_arc_points=n_dense)
+
+    # ---- 2. Curvature on dense grid ----
+    kappa = compute_signed_curvature(x_d, y_d)  # signed
+    abs_kappa = np.abs(kappa)
+
+    # ---- 3. Arc-length on dense grid ----
+    dx = np.diff(x_d)
+    dy = np.diff(y_d)
+    ds = np.hypot(dx, dy)
+    ds = np.concatenate(([0.0], ds))        # ds[0] = 0
+
+    # ---- 4. Curvature-based cornering ceiling ----
+    safe_kappa = np.maximum(abs_kappa, 1e-6)
+    v_corner = np.sqrt(ay_max / safe_kappa)
+    v_corner = np.clip(v_corner, v_min, v_max)
+
+    # ---- 5. Steering-rate speed ceiling (novel coupling) ----
+    #   dkappa/ds tells us how fast the curvature changes per meter.
+    #   At speed v the *temporal* curvature change rate is |dk/ds| * v.
+    #   Required steering rate ≈ |dk/ds| * v * wheelbase  (small-angle approx).
+    #   Solving for v:  v_steer = steer_rate_max / (|dk/ds| * wheelbase)
+    s_cum = np.concatenate(([0.0], np.cumsum(np.hypot(np.diff(x_d), np.diff(y_d)))))
+    dkappa_ds = np.gradient(abs_kappa, s_cum + 1e-9)
+    abs_dkds = np.abs(dkappa_ds)
+    denom_steer = abs_dkds * wheelbase + 1e-9
+    v_steer = steer_rate_max / denom_steer
+    v_steer = np.clip(v_steer, v_min, v_max)
+
+    # ---- 6. Combined ceiling ----
+    v_limit = np.minimum(v_corner, v_steer)
+    v_limit = np.minimum(v_limit, v_max)
+
+    # ---- 7. Forward pass (acceleration limited) ----
+    v_fwd = v_limit.copy()
+    v_fwd[0] = min(v_current, v_limit[0], v_max)
+    for i in range(1, n_dense):
+        ds_i = max(ds[i], 1e-9)
+        v_reach2 = v_fwd[i - 1] ** 2 + 2.0 * a_max * ds_i
+        v_fwd[i] = min(v_limit[i], math.sqrt(max(0.0, v_reach2)))
+
+    # ---- 8. Backward pass (deceleration limited) ----
+    #    Conservative: assume we must be at v_min at the end of the window
+    #    because we can't see what comes next.
+    v_prof = v_fwd.copy()
+    v_prof[-1] = min(v_prof[-1], v_min)
+    for i in range(n_dense - 2, -1, -1):
+        ds_i = max(ds[i + 1], 1e-9)
+        v_reach2 = v_prof[i + 1] ** 2 + 2.0 * d_max * ds_i
+        v_prof[i] = min(v_prof[i], math.sqrt(max(0.0, v_reach2)))
+
+    # Enforce bounds
+    v_prof = np.clip(v_prof, v_min, v_max)
+
+    # ---- 9. Map back to original waypoints ----
+    #    Use arc-length interpolation (original → dense)
+    s_orig = np.concatenate(([0.0], np.cumsum(np.hypot(np.diff(route_x), np.diff(route_y)))))
+    s_dense_total = s_cum[-1] if s_cum[-1] > 0 else 1.0
+    s_orig_norm = s_orig / max(s_orig[-1], 1e-9)
+    s_dense_norm = s_cum / max(s_dense_total, 1e-9)
+    v_orig = np.interp(s_orig_norm, s_dense_norm, v_prof)
+
+    return v_orig, v_prof
+
+
+def anticipatory_steering(steer_candidates, best_idx, path_len,
+                          lead_alpha=LEAD_ALPHA, lead_offset=LEAD_OFFSET):
+    """
+    Blend current best steering with a look-ahead to pre-load the
+    rate-limited actuator.
+
+    steer_candidates : dict  {path_index: steer_angle}
+    best_idx         : int   index chosen by the optimiser
+    lead_alpha       : float blend weight toward the future angle
+    lead_offset      : int   how many indices ahead to peek
+
+    Returns the blended steering command (rad).
+    """
+    base = steer_candidates.get(best_idx, 0.0)
+    future_idx = min(best_idx + lead_offset, path_len - 1)
+    future = steer_candidates.get(future_idx, base)
+    return (1.0 - lead_alpha) * base + lead_alpha * future

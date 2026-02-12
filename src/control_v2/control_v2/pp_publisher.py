@@ -11,6 +11,7 @@ import math
 import os
 import sys
 
+
 # We will implement necessary math inline to ensure this script is self-contained
 # and meets the specific sequential requirement without external dependency behavior.
 
@@ -19,10 +20,10 @@ class PathPublisher(Node):
         super().__init__('pp_publisher')
 
         # Parameters
-        self.declare_parameter('path_file', 'small_track.csv')
-        self.declare_parameter('num_points', 8) # Increased default for better perception viz
+        self.declare_parameter('path_file', 'pathpoints_shifted.csv')
+        self.declare_parameter('num_points', 15) # Increased default for better perception viz
         self.declare_parameter('interval_m', 0.5) 
-        self.declare_parameter('publish_rate', 3.0) # Faster rate for smooth updates
+        self.declare_parameter('publish_rate', 6.0) # Faster rate for smooth updates
         self.declare_parameter('loop', False)
 
         path_file = self.get_parameter('path_file').get_parameter_value().string_value
